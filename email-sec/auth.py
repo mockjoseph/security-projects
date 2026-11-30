@@ -1,29 +1,5 @@
 # auth.py
 
-# GOAL : Answer if the email is really
-# from the domain the reader sees in "From"
-
-# Direction : Read Authentication-Results
-# These are flagged by email provider (like gmail / outlook)
-
-# SPF : Proves the connecting server (boundary hop) is
-# authorized to send for a domain or not
-# Checks against the Return-Path (sender domain)
-# Problem is that this is not enough alone, the domain
-# can be anything
-
-# DKIM : Proves if a domain signed the message or not
-# and proves if the message was changed after sending
-# d = domain in signature
-# Problem is that signing domain can be anything
-# attackers can use their own domain to sign making this look
-# legitamete
-
-# DMARC : Proves SPF or DKIM passed for the same domain as From
-# Checks this against the From domain
-# This only works if the real domain owner published a DMARC policy
-
-
 import re
 import json
 
@@ -139,7 +115,13 @@ def parse_dkim_tags(signature: str) -> dict:
     Parse one DKIM-Signature header into {tag: value}.
     Split on ';', then each piece on the FIRST '='; strip all whitespace from values.
     """
-    pass
+    tags = {}
+    for piece in signature.split(";"):
+        if not piece.strip():
+            continue                                   # empty piece after a trailing ';'
+        name, _, value = piece.partition("=")          # split at the FIRST '=' only
+        tags[name.strip().lower()] = "".join(value.split())
+    return tags
 
 
 def google_dkim_verdicts(header: str) -> list[dict]:
@@ -148,8 +130,25 @@ def google_dkim_verdicts(header: str) -> list[dict]:
     Each -> {"verdict": "pass", "domain": "nytimes.com", "selector": "scph20250409", "b_prefix": "SIzWjmvA"}
     (domain comes from header.d=, or from header.i= after the '@')
     """
-    pass
+    if not header:
+        return []
 
+    def field(pattern, clause):
+        m = re.search(pattern, clause)
+        return m.group(1) if m else ""
+
+    verdicts = []
+    for clause in re.findall(r"\bdkim=[^;]*", header):
+        domain = field(r"\bheader\.d=([^\s;]+)", clause)
+        if not domain:                                   # fall back to header.i=@domain
+            domain = field(r"\bheader\.i=([^\s;]+)", clause).rpartition("@")[2]
+        verdicts.append({
+            "verdict":  field(r"^dkim=(\w+)", clause).lower(),
+            "domain":   domain.lower(),
+            "selector": field(r"\bheader\.s=([^\s;]+)", clause),
+            "b_prefix": field(r"\bheader\.b=([^\s;]+)", clause),
+        })
+    return verdicts
 
 def prove_dkim(boundary, message) -> list[dict]:
     """
@@ -161,10 +160,13 @@ def prove_dkim(boundary, message) -> list[dict]:
     returns: one dict per DKIM-Signature (empty list if there are none)
     """
     header = trusted_auth_result(boundary, message)
+    print("Header: ", header)
     verdicts = google_dkim_verdicts(header)
     results = []
     for signature in message.get("dkim_signatures", []):
+        #print(signature)
         tags = parse_dkim_tags(signature)
+        
         # find this signature's verdict: match b_prefix to tags["b"], else d + s
         # build the result dict, call alignment(tags["d"], from_domain)
     return results
@@ -173,6 +175,7 @@ def prove_dmarc():
 
     pass
 
+'''
 with open("sample.json") as f:
     message = json.load(f)
 
@@ -180,6 +183,28 @@ spf = re.search(r"spf=\s*(\S+)", message["auth_results"][0])
 if spf:
     print(spf.group(1))   # e.g. pass
 
+
+
 if spf.group(1) == "pass":
     ip = re.search(r"designates\s+(\S+)", message["auth_results"][0])
     print(ip.group(1))
+'''
+
+if __name__ == "__main__":
+    import json
+    import sys
+    import hops
+
+    path = sys.argv[1] if len(sys.argv) > 1 else "sample.json"
+    with open(path, "r", encoding="utf-8") as f:
+        message = json.load(f)
+
+    boundary = hops.get_boundary(message)
+    print("Boundary:", boundary["by"] if boundary else None, boundary["from_ip"] if boundary else "")
+
+    # Test whichever piece you're working on:
+    print(prove_spf(boundary, message))
+    for signature in message["dkim_signatures"]:
+        print(parse_dkim_tags(signature))
+
+    prove_dkim(boundary, message)
